@@ -1,0 +1,133 @@
+{
+  "version": 1,
+  "author": "escape-room-puzzles",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "wokwi-esp32-devkit-v1", "id": "esp", "top": 14.3, "left": 196.6, "attrs": {} },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn0",
+      "top": 80,
+      "left": 0,
+      "attrs": { "color": "red", "label": "BTN0 (GPIO32)" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn1",
+      "top": 130,
+      "left": 0,
+      "attrs": { "color": "green", "label": "BTN1 (GPIO33)" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn2",
+      "top": 180,
+      "left": 0,
+      "attrs": { "color": "blue", "label": "BTN2 (GPIO25)" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn3",
+      "top": 230,
+      "left": 0,
+      "attrs": { "color": "yellow", "label": "BTN3 (GPIO26)" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn4",
+      "top": 280,
+      "left": 0,
+      "attrs": { "color": "orange", "label": "BTN4 (GPIO27)" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn5",
+      "top": 330,
+      "left": 0,
+      "attrs": { "color": "purple", "label": "BTN5 (GPIO13)" }
+    },
+    {
+      "type": "wokwi-led-strip",
+      "id": "strip1",
+      "top": -74.7,
+      "left": 412.8,
+      "attrs": { "pixels": "19", "pixelShape": "circle" }
+    },
+    {
+      "type": "wokwi-led-strip",
+      "id": "strip2",
+      "top": -17.1,
+      "left": 412.8,
+      "attrs": { "pixels": "19", "pixelShape": "circle" }
+    },
+    {
+      "type": "wokwi-led-strip",
+      "id": "strip3",
+      "top": 50.1,
+      "left": 412.8,
+      "attrs": { "pixels": "19", "pixelShape": "circle" }
+    },
+    {
+      "type": "wokwi-led-strip",
+      "id": "strip4",
+      "top": 117.3,
+      "left": 412.8,
+      "attrs": { "pixels": "19", "pixelShape": "circle" }
+    },
+    {
+      "type": "wokwi-led-strip",
+      "id": "strip5",
+      "top": 174.9,
+      "left": 412.8,
+      "attrs": { "pixels": "19", "pixelShape": "circle" }
+    },
+    {
+      "type": "wokwi-led-strip",
+      "id": "strip6",
+      "top": 232.5,
+      "left": 412.8,
+      "attrs": { "pixels": "19", "pixelShape": "circle" }
+    }
+  ],
+  "connections": [
+    [ "esp:4", "esp:GND.2", "gray", [] ],
+    [ "btn0:1.r", "esp:32", "red", [] ],
+    [ "btn1:1.r", "esp:33", "green", [] ],
+    [ "btn2:1.r", "esp:25", "blue", [] ],
+    [ "btn3:1.r", "esp:26", "yellow", [] ],
+    [ "btn4:1.r", "esp:27", "orange", [] ],
+    [ "btn5:1.r", "esp:13", "purple", [] ],
+    [ "esp:D5", "strip1:DIN", "green", [ "h61.9", "v-123.3" ] ],
+    [ "strip1:DOUT", "strip2:DIN", "green", [ "h17.4", "v28.4", "h-489.6", "v28.8" ] ],
+    [ "strip2:DOUT", "strip3:DIN", "green", [ "h17.4", "v28.4", "h-489.6", "v38.4" ] ],
+    [ "strip3:DOUT", "strip4:DIN", "green", [ "h17.4", "v28.4", "h-489.6", "v38.4" ] ],
+    [ "strip4:DOUT", "strip5:DIN", "green", [ "h17.4", "v28.4", "h-489.6", "v28.8" ] ],
+    [ "strip5:DOUT", "strip6:DIN", "green", [ "h17.4", "v28.4", "h-489.6", "v28.8" ] ],
+    [ "esp:VIN", "strip1:VDD", "red", [ "h-28.8", "v-230.4" ] ],
+    [ "esp:VIN", "strip2:VDD", "red", [ "h-9.6", "v-192" ] ],
+    [ "esp:VIN", "strip3:VDD", "red", [ "h-19.2", "v57.6", "h124.8", "v-172.8" ] ],
+    [ "esp:VIN", "strip4:VDD", "red", [ "h-19.2", "v57.6", "h124.8", "v-105.6" ] ],
+    [ "esp:VIN", "strip5:VDD", "red", [ "h-19.2", "v57.6", "h124.8", "v-48" ] ],
+    [ "esp:VIN", "strip6:VDD", "red", [ "h-19.2", "v57.6", "h124.8", "v9.6" ] ],
+    [ "esp:GND.1", "strip1:VSS", "black", [ "h76.5", "v-211.3" ] ],
+    [ "esp:GND.1", "strip2:VSS", "black", [ "h76.5", "v-153.7" ] ],
+    [ "esp:GND.1", "strip3:VSS", "black", [ "h76.5", "v-86.5" ] ],
+    [ "esp:GND.1", "strip4:VSS", "black", [ "h76.5", "v-19.3" ] ],
+    [ "esp:GND.1", "strip5:VSS", "black", [ "h76.5", "v38.3" ] ],
+    [ "esp:GND.1", "strip6:VSS", "black", [ "h76.5", "v95.9" ] ],
+    [ "esp:D32", "btn0:1.r", "green", [ "h0" ] ],
+    [ "esp:D33", "btn1:1.r", "green", [ "h-115.2", "v38.4" ] ],
+    [ "esp:D25", "btn2:1.r", "green", [ "h-105.6", "v38.4" ] ],
+    [ "esp:D26", "btn3:1.r", "green", [ "h-96", "v-0.1" ] ],
+    [ "esp:D27", "btn4:1.r", "green", [ "h-86.4", "v28.5" ] ],
+    [ "esp:D13", "btn5:1.r", "green", [ "h-76.8", "v-0.2" ] ],
+    [ "esp:GND.2", "btn0:2.r", "black", [ "h-124.8", "v-48.1" ] ],
+    [ "esp:GND.2", "btn1:2.r", "black", [ "h0" ] ],
+    [ "esp:GND.2", "btn2:2.r", "black", [ "h-124.8", "v47.9" ] ],
+    [ "esp:GND.2", "btn3:2.r", "black", [ "h-124.8", "v-0.1" ] ],
+    [ "esp:GND.2", "btn4:2.r", "black", [ "h-124.8", "v-0.1" ] ],
+    [ "esp:GND.2", "btn5:2.r", "black", [ "h-124.8", "v201.5" ] ],
+    [ "esp:D4", "esp:GND.1", "green", [ "h28.5", "v0.1" ] ]
+  ],
+  "dependencies": {}
+}

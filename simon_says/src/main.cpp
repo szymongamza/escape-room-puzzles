@@ -24,11 +24,11 @@ const char* PUZZLE_ID = "simon-says";                     // <<< zmien
 /* ─── LED CONFIG ──────────────────────────────────────────────────────────── */
 #define LED_DATA_PIN   5
 #define LED_BRIGHTNESS 150
-#define NUM_LEDS       197      // 26+36+36+36+36+27
+#define NUM_LEDS       114      // 6x19
 
-//                              btn:  0   1   2    3    4    5
-const int LED_START[NUM_BUTTONS] = {  0, 26, 62,  98, 134, 170 };
-const int LED_COUNT[NUM_BUTTONS] = { 26, 36, 36,  36,  36,  27 };
+//                              btn:  0   1   2   3   4   5
+const int LED_START[NUM_BUTTONS] = {  0, 19, 38, 57, 76, 95 };
+const int LED_COUNT[NUM_BUTTONS] = { 19, 19, 19, 19, 19, 19 };
 
 const CRGB BUTTON_COLORS[NUM_BUTTONS] = {
   CRGB::Red,
@@ -44,6 +44,11 @@ CRGB leds[NUM_LEDS];
 /* ─── BUTTON CONFIG ───────────────────────────────────────────────────────── */
 // INPUT_PULLUP: przyciski lacz pin do GND
 const int BUTTON_PINS[NUM_BUTTONS] = { 32, 33, 25, 26, 27, 13 };
+
+/* ─── TEST MODE ───────────────────────────────────────────────────────────── */
+// Podlacz pin do GND zeby wlaczyc tryb testowy (bez WiFi/MQTT, auto-start i auto-reset).
+#define TEST_MODE_PIN 4
+bool testMode = false;
 
 /* ─── MQTT TOPICS ─────────────────────────────────────────────────────────── */
 String baseTopic      = String("chata_tajemnic/") + PUZZLE_ID + "/";
@@ -84,9 +89,16 @@ bool          btnPrev[NUM_BUTTONS]      = {};
 bool          btnStable[NUM_BUTTONS]    = {};
 unsigned long btnDebounceTs[NUM_BUTTONS] = {};
 
+/* ─── RTOS QUEUES ─────────────────────────────────────────────────────────── */
+struct MqttCommand { char cmd[32]; };
+struct MqttMessage { char topic[64]; char payload[256]; bool retained; };
+
+static QueueHandle_t cmdQueue;
+static QueueHandle_t pubQueue;
+
 /* ─── NETWORK CLIENTS ─────────────────────────────────────────────────────── */
-WiFiClient   wifiClient;
-PubSubClient mqtt(wifiClient);
+static WiFiClient   wifiClient;
+static PubSubClient mqtt(wifiClient);
 
 
 /* ══════════════════════════ LED HELPERS ══════════════════════════════════════ */
@@ -138,16 +150,18 @@ void logMessage(const char* msg) {
   Serial.print("[LOG] ");
   Serial.println(msg);
 
-  if (!mqtt.connected()) return;
+  if (testMode) return;
 
   StaticJsonDocument<192> doc;
   doc["puzzle"]  = PUZZLE_ID;
   doc["message"] = msg;
   doc["uptime"]  = millis() / 1000;
 
-  char buf[192];
-  serializeJson(doc, buf, sizeof(buf));
-  mqtt.publish(topicLogs.c_str(), buf);
+  MqttMessage m;
+  strlcpy(m.topic, topicLogs.c_str(), sizeof(m.topic));
+  serializeJson(doc, m.payload, sizeof(m.payload));
+  m.retained = false;
+  xQueueSend(pubQueue, &m, 0);
 }
 
 void publishStatus() {
@@ -156,14 +170,18 @@ void publishStatus() {
   doc["status"] = stateToString(puzzleState);
   doc["level"]  = currentLevel;
 
-  char buf[192];
-  serializeJson(doc, buf, sizeof(buf));
-  // retained=true: dashboard always gets the latest state on connect
-  mqtt.publish(topicStatus.c_str(), buf, true);
+  MqttMessage m;
+  strlcpy(m.topic, topicStatus.c_str(), sizeof(m.topic));
+  serializeJson(doc, m.payload, sizeof(m.payload));
+  m.retained = true;
+  if (!testMode) xQueueSend(pubQueue, &m, 0);
+
   logMessage(stateToString(puzzleState));
 }
 
 void publishDebug() {
+  if (testMode) return;
+
   // Snapshot of all hardware and game state — sent once on demand (cmd DEBUG).
   StaticJsonDocument<384> doc;
   doc["puzzle"]      = PUZZLE_ID;
@@ -180,9 +198,12 @@ void publishDebug() {
   JsonArray btns = doc.createNestedArray("buttons");
   for (int i = 0; i < NUM_BUTTONS; i++) btns.add(digitalRead(BUTTON_PINS[i]) == LOW);
 
-  char buf[384];
-  serializeJson(doc, buf, sizeof(buf));
-  mqtt.publish(topicDebug.c_str(), buf);
+  MqttMessage m;
+  strlcpy(m.topic, topicDebug.c_str(), sizeof(m.topic));
+  serializeJson(doc, m.payload, sizeof(m.payload));
+  m.retained = false;
+  xQueueSend(pubQueue, &m, 0);
+
   logMessage("DEBUG snapshot sent");
 }
 
@@ -363,6 +384,16 @@ void updateWinAnim() {
     puzzleState    = SOLVED;
     publishStatus();
   }
+
+  if (testMode && solvePublished && now - phaseTimer >= WIN_ANIM_MS + 2000) {
+    Serial.println("[TEST] Auto-reset — nowa gra");
+    puzzleState     = RUNNING;
+    puzzleStartTime = millis();
+    solvePublished  = false;
+    generatePattern();
+    currentLevel    = 1;
+    startShowSequence();
+  }
 }
 
 /* ─── dispatcher ────────────────────────────────────────────────────────────── */
@@ -381,9 +412,7 @@ void updateGame() {
 
 /* ══════════════════════════ MQTT ═════════════════════════════════════════════ */
 
-void handleCommand(JsonDocument& doc) {
-  const char* cmd = doc["cmd"] | "";
-
+void handleCommand(const char* cmd) {
   if (strcmp(cmd, "START") == 0) {
     puzzleState     = RUNNING;
     puzzleStartTime = millis();
@@ -417,59 +446,115 @@ void handleCommand(JsonDocument& doc) {
 
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
   StaticJsonDocument<256> doc;
-  DeserializationError err = deserializeJson(doc, payload, length);
-  if (err) {
+  if (deserializeJson(doc, payload, length)) {
     logMessage("Blad parsowania JSON");
     return;
   }
-  handleCommand(doc);
+
+  const char* cmd = doc["cmd"] | "";
+  if (*cmd == '\0') return;
+
+  MqttCommand c;
+  strlcpy(c.cmd, cmd, sizeof(c.cmd));
+  xQueueSend(cmdQueue, &c, 0);
 }
 
-void connectWiFi() {
-  static unsigned long lastAttempt = 0;
-  static bool          connecting  = false;
-  unsigned long        now         = millis();
 
-  if (WiFi.status() == WL_CONNECTED) {
-    if (connecting) { connecting = false; logMessage("WiFi: polaczono"); }
-    return;
-  }
+/* ══════════════════════════ TASK: NETWORK (Core 0) ══════════════════════════ */
 
-  if (connecting) {
-    if (now - lastAttempt >= 10000) {
-      connecting = false;
-      WiFi.disconnect();
-      lastAttempt = now;
-      logMessage("WiFi: timeout, ponowna proba za 15s");
+static void networkTask(void*) {
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setCallback(mqttCallback);
+  mqtt.setBufferSize(512);
+
+  for (;;) {
+    /* WiFi */
+    if (WiFi.status() != WL_CONNECTED) {
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+      for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) {
+        vTaskDelay(pdMS_TO_TICKS(250));
+      }
+      if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("[NET] WiFi: polaczono");
+      } else {
+        WiFi.disconnect();
+        vTaskDelay(pdMS_TO_TICKS(15000));
+        continue;
+      }
     }
-    return;
+
+    /* MQTT */
+    if (!mqtt.connected()) {
+      if (mqtt.connect(PUZZLE_ID)) {
+        mqtt.subscribe(topicCmd.c_str());
+        publishStatus();
+        Serial.println("[NET] MQTT: polaczono");
+      } else {
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        continue;
+      }
+    }
+
+    /* Oproznij kolejke wychodzaca */
+    MqttMessage m;
+    while (xQueueReceive(pubQueue, &m, 0) == pdTRUE) {
+      mqtt.publish(m.topic, (const uint8_t*)m.payload, strlen(m.payload), m.retained);
+    }
+
+    mqtt.loop();
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
-
-  // lastAttempt==0 means first boot — connect immediately, skip the 15s cooldown
-  if (lastAttempt != 0 && now - lastAttempt < 15000) return;
-
-  lastAttempt = now;
-  connecting  = true;
-  logMessage("WiFi: laczenie...");
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
 }
 
-void connectMQTT() {
-  if (mqtt.connected()) return;
-  if (WiFi.status() != WL_CONNECTED) return;
 
-  static unsigned long lastAttempt = 0;
-  if (millis() - lastAttempt < 5000) return;
-  lastAttempt = millis();
+/* ══════════════════════════ TASK: GAME (Core 1) ═════════════════════════════ */
 
-  if (mqtt.connect(PUZZLE_ID)) {
-    mqtt.subscribe(topicCmd.c_str());
-    publishStatus();
-    logMessage("MQTT: polaczono");
-  } else {
-    char buf[40];
-    snprintf(buf, sizeof(buf), "MQTT: blad %d", mqtt.state());
-    logMessage(buf);
+static void gameTask(void*) {
+  if (testMode) {
+    puzzleState     = RUNNING;
+    puzzleStartTime = millis();
+    solvePublished  = false;
+    generatePattern();
+    currentLevel    = 1;
+    startShowSequence();
+  }
+
+  for (;;) {
+    /* Odbierz komendy z sieci */
+    MqttCommand c;
+    while (xQueueReceive(cmdQueue, &c, 0) == pdTRUE) {
+      handleCommand(c.cmd);
+    }
+
+    if (gamePhase != PHASE_IDLE) {
+      updateGame();
+    }
+
+    /* Telemetria co 5 sekund */
+    if (!testMode) {
+      static unsigned long lastTelemetry = 0;
+      if (millis() - lastTelemetry >= 5000) {
+        lastTelemetry = millis();
+
+        StaticJsonDocument<256> doc;
+        doc["puzzle"]    = PUZZLE_ID;
+        doc["state"]     = stateToString(puzzleState);
+        doc["phase"]     = phaseToString(gamePhase);
+        doc["level"]     = currentLevel;
+        doc["uptime"]    = millis() / 1000;
+        doc["heap_free"] = ESP.getFreeHeap();
+        doc["rssi"]      = WiFi.RSSI();
+        doc["temp_c"]    = temperatureRead();
+
+        MqttMessage m;
+        strlcpy(m.topic, topicTelemetry.c_str(), sizeof(m.topic));
+        serializeJson(doc, m.payload, sizeof(m.payload));
+        m.retained = false;
+        xQueueSend(pubQueue, &m, 0);
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
 
@@ -478,54 +563,30 @@ void connectMQTT() {
 
 void setup() {
   Serial.begin(115200);
-  randomSeed(esp_random());  // hardware RNG — analogRead(0) is near-constant on ESP32
+  randomSeed(esp_random());
+
+  pinMode(TEST_MODE_PIN, INPUT_PULLUP);
+  testMode = (digitalRead(TEST_MODE_PIN) == LOW);
+  if (testMode) Serial.println("[TEST] Tryb testowy aktywny — WiFi/MQTT wylaczone");
 
   for (int i = 0; i < NUM_BUTTONS; i++) {
     pinMode(BUTTON_PINS[i], INPUT_PULLUP);
   }
 
-  FastLED.addLeds<WS2812B, LED_DATA_PIN, GRB>(leds, NUM_LEDS);
+1222222  FastLED.addLeds<WS2812B, LED_DATA_PIN, GRB>(leds, NUM_LEDS);
   FastLED.setBrightness(LED_BRIGHTNESS);
   FastLED.clear();
   FastLED.show();
 
-  mqtt.setServer(MQTT_HOST, MQTT_PORT);
-  mqtt.setCallback(mqttCallback);
-  mqtt.setBufferSize(512);  // default 256 is too small for /debug payload
+  cmdQueue = xQueueCreate(8,  sizeof(MqttCommand));
+  pubQueue = xQueueCreate(16, sizeof(MqttMessage));
 
-  connectWiFi();
-  connectMQTT();
-
-  logMessage("Simon Says gotowy");
+  xTaskCreatePinnedToCore(gameTask, "game", 4096, nullptr, 2, nullptr, 1);
+  if (!testMode) {
+    xTaskCreatePinnedToCore(networkTask, "network", 6144, nullptr, 1, nullptr, 0);
+  }
 }
 
 void loop() {
-  connectWiFi();
-  connectMQTT();
-  mqtt.loop();
-
-  if (gamePhase != PHASE_IDLE) {
-    updateGame();
-  }
-
-  static unsigned long lastTelemetry = 0;
-  if (millis() - lastTelemetry >= 5000) {
-    lastTelemetry = millis();
-
-    if (mqtt.connected()) {
-      StaticJsonDocument<256> doc;
-      doc["puzzle"]    = PUZZLE_ID;
-      doc["state"]     = stateToString(puzzleState);
-      doc["phase"]     = phaseToString(gamePhase);
-      doc["level"]     = currentLevel;
-      doc["uptime"]    = millis() / 1000;
-      doc["heap_free"] = ESP.getFreeHeap();
-      doc["rssi"]      = WiFi.RSSI();
-      doc["temp_c"]    = temperatureRead();
-
-      char buf[256];
-      serializeJson(doc, buf, sizeof(buf));
-      mqtt.publish(topicTelemetry.c_str(), buf);
-    }
-  }
+  vTaskDelete(nullptr);
 }

@@ -14,45 +14,47 @@ const int   MQTT_PORT = 1883;
 const char* PUZZLE_ID = "aulos-lira"; /* <<< zmien na unikalna nazwe zagadki */
 
 /* ================= MQTT TOPICS ================= */
-/*
- * MQTT to protokol komunikacyjny dzialajacy na zasadzie "skrzynki pocztowej".
- * Urzadzenia wysylaja wiadomosci do "tematow" (topics) i subskrybuja tematy
- * zeby otrzymywac wiadomosci. Serwer gry jest centralnym posrednikiem.
- *
- * Ta zagadka uzywa czterech tematow (budowanych automatycznie z PUZZLE_ID):
- *   .../cmd       - serwer wysyla tu komendy do zagadki (my nasluchujemy)
- *   .../status    - my wysylamy tu informacje o zmianie stanu
- *   .../telemetry - my wysylamy tu "bicie serca" co 5 sekund
- *   .../logs      - my wysylamy tu wiadomosci diagnostyczne
- *
- * Nie musisz tu nic zmieniac.
- */
 String topicCmd       = String("chata_tajemnic/") + PUZZLE_ID + "/cmd";
 String topicStatus    = String("chata_tajemnic/") + PUZZLE_ID + "/status";
 String topicTelemetry = String("chata_tajemnic/") + PUZZLE_ID + "/telemetry";
 String topicLogs      = String("chata_tajemnic/") + PUZZLE_ID + "/logs";
 
 /* ================= PUZZLE STATES ================= */
-/*
- * Zagadka zawsze jest w jednym z ponizszych stanow.
- * Mozesz dodawac wlasne (np. SHOW_HINT) - podswietlenie jakiegos pola jako podpowiedz?
- */
-enum PuzzleState {
-  IDLE,    /* zagadka zablokowana, czeka na komende START od serwera */
-  RUNNING, /* zagadka aktywna - gracz moze ja rozwiazac              */
-  SOLVED,  /* zagadka rozwiazana                                     */
-};
-
+enum PuzzleState { IDLE, RUNNING, SOLVED };
 PuzzleState state = IDLE;
 unsigned long puzzleStartTime = 0;
 
+/* ================= TEST MODE ================= */
+/*
+ * Podlacz TEST_MODE_PIN do GND zeby wlaczyc tryb testowy.
+ * WiFi/MQTT sa wylaczone — zagadka auto-startuje i po rozwiazaniu
+ * automatycznie wraca do RUNNING.
+ */
+#define TEST_MODE_PIN 4
+bool testMode = false;
+
+/* ================= RTOS QUEUES ================= */
+/*
+ * Jedyny kanal komunikacji miedzy taskami — bez mutexow, bez wspoldzielonych
+ * zmiennych pisanych z obu stron.
+ *
+ *   cmdQueue  (siec -> gra):  komendy przychodzace z MQTT (np. "START")
+ *   pubQueue  (gra -> siec):  wiadomosci do wyslania przez MQTT
+ *
+ * Jesli potrzebujesz przekazac wiecej pol z JSON (np. {"cmd":"SET","value":5}),
+ * zmien MqttCommand zeby przechowywala caly payload zamiast tylko cmd.
+ */
+struct MqttCommand { char cmd[32]; };
+struct MqttMessage { char topic[64]; char payload[256]; bool retained; };
+
+static QueueHandle_t cmdQueue;
+static QueueHandle_t pubQueue;
+
 /* ================= CLIENTS ================= */
-/* Wewnetrzne obiekty polaczenia */
-WiFiClient wifiClient;
-PubSubClient mqtt(wifiClient);
+static WiFiClient   wifiClient;
+static PubSubClient mqtt(wifiClient);
 
 /* ================= STATE MAPPING ================= */
-
 const char* stateToString(PuzzleState s) {
   switch (s) {
     case IDLE:    return "IDLE";
@@ -64,75 +66,68 @@ const char* stateToString(PuzzleState s) {
 
 /* ================= LOGGING ================= */
 /*
- * Wysyla wiadomosc tekstowa do serwera
- * oraz na monitor szeregowy (Serial) - dziala zawsze, nawet bez polaczenia MQTT.
- * Uzywaj do informowania o waznych zdarzeniach w zagadce.
+ * Wysyla wiadomosc na Serial i do MQTT (przez kolejke).
+ * Bezpieczna do wywolania z dowolnego taska.
  */
 void logMessage(const char* msg) {
   Serial.print("[LOG] ");
   Serial.println(msg);
 
-  if (!mqtt.connected()) return;
+  if (testMode) return;
 
-  /* 192 bajty: PubSubClient ma domyslny limit pakietu 256 B.
-   * Odejmujac naglowek MQTT (2B) + dlugosc tematu (2B) + temat "…/logs" (30B) = 34B narzutu,
-   * zostaje 222B na payload - 192B daje bezpieczny margines. */
   StaticJsonDocument<192> doc;
   doc["puzzle"]  = PUZZLE_ID;
   doc["message"] = msg;
   doc["uptime"]  = millis() / 1000;
 
-  char buffer[192];
-  serializeJson(doc, buffer, sizeof(buffer));
-  mqtt.publish(topicLogs.c_str(), buffer);
+  MqttMessage m;
+  strlcpy(m.topic, topicLogs.c_str(), sizeof(m.topic));
+  serializeJson(doc, m.payload, sizeof(m.payload));
+  m.retained = false;
+  xQueueSend(pubQueue, &m, 0);  // non-blocking: wiadomosc jest porzucana gdy kolejka pelna
 }
 
 /* ================= STATUS ================= */
 /*
- * Wysyla aktualny stan zagadki do serwera.
- * Wywoluj zawsze gdy zmieniasz zmienna "state" - serwer musi o tym wiedziec.
+ * Wysyla aktualny stan zagadki. Wywoluj zawsze gdy zmieniasz "state".
+ * Bezpieczna do wywolania z dowolnego taska.
  */
 void publishStatus() {
+  logMessage(stateToString(state));
+  if (testMode) return;
+
   StaticJsonDocument<128> doc;
   doc["puzzle"] = PUZZLE_ID;
   doc["status"] = stateToString(state);
 
-  char buffer[128];
-  serializeJson(doc, buffer, sizeof(buffer)); /* zawsze podaj rozmiar bufora zeby uniknaс przepelnienia */
-  mqtt.publish(topicStatus.c_str(), buffer);
-
-  logMessage(stateToString(state));
+  MqttMessage m;
+  strlcpy(m.topic, topicStatus.c_str(), sizeof(m.topic));
+  serializeJson(doc, m.payload, sizeof(m.payload));
+  m.retained = true;
+  xQueueSend(pubQueue, &m, 0);
 }
 
 /* ================= COMMAND HANDLING ================= */
 /*
- * Serwer moze wyslac komendy do zagadki. Obslugiwane komendy:
- *   START       - aktywuje zagadke (IDLE -> RUNNING)
- *   RESET       - resetuje zagadke do stanu poczatkowego (-> IDLE)
- *   FORCE_SOLVE - wymusza rozwiazanie bez udzialu gracza (-> SOLVED)
- *
+ * Wywolywana przez task gry po odebraniu komendy z kolejki.
  * Mozesz dodawac wlasne komendy wedlug potrzeb.
  */
-void handleCommand(JsonDocument& doc) {
-  const char* cmd = doc["cmd"] | "";
-
+void handleCommand(const char* cmd) {
   if (strcmp(cmd, "START") == 0) {
     state = RUNNING;
     puzzleStartTime = millis();
     publishStatus();
-    logMessage("Komenda START odebrana");
+    /* TODO: inicjalizacja stanu zagadki (liczniki, pozycje, flagi) */
   }
   else if (strcmp(cmd, "RESET") == 0) {
     state = IDLE;
     publishStatus();
-    logMessage("Komenda RESET odebrana");
-    /* TODO: zresetuj tutaj stan swojej zagadki (liczniki, flagi, urzadzenia) */
+    /* TODO: zresetuj stan zagadki */
   }
   else if (strcmp(cmd, "FORCE_SOLVE") == 0) {
     state = SOLVED;
     publishStatus();
-    logMessage("Komenda FORCE_SOLVE odebrana");
-    /* TODO: wyzwol tutaj efekt rozwiazania (elektrozamek, dzwiek, LED itp.) */
+    /* TODO: wyzwol efekt rozwiazania (elektrozamek, dzwiek, LED itp.) */
   }
   else {
     logMessage("Nieznana komenda");
@@ -141,164 +136,170 @@ void handleCommand(JsonDocument& doc) {
 
 /* ================= MQTT CALLBACK ================= */
 /*
- * Ta funkcja jest wywolywana automatycznie gdy przyjdzie wiadomosc z serwera.
- * Nie wywoluj jej recznie.
+ * Wywolywana przez mqtt.loop() w taskNetworku — NIE dotykaj tu stanu gry.
+ * Wypakowujemy tylko pole "cmd" i wrzucamy na kolejke.
  */
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
   StaticJsonDocument<256> doc;
+  if (deserializeJson(doc, payload, length)) return;
 
-  DeserializationError err = deserializeJson(doc, payload, length);
-  if (err) {
-    logMessage("Blad parsowania JSON komendy");
-    return;
-  }
+  const char* cmd = doc["cmd"] | "";
+  if (*cmd == '\0') return;
 
-  handleCommand(doc);
+  MqttCommand c;
+  strlcpy(c.cmd, cmd, sizeof(c.cmd));
+  xQueueSend(cmdQueue, &c, 0);
 }
 
-/* ================= CONNECT ================= */
+/* ══════════════════════════ TASK: NETWORK (Core 0) ══════════════════════════ */
 /*
- * Ponizsze funkcje zarzadzaja polaczeniem WiFi i MQTT.
- * Sa wywolywane automatycznie w loop() - nie musisz ich wywolywac recznie.
- *
- * Wazne: obie funkcje maja "cooldown" - ograniczenie czestotliwosci prob
- * polaczenia. Bez cooldownu, gdy siec jest niedostepna, kazde wywolanie
- * blokowaloby procesor na kilka sekund i zagadka przestalaby reagowac.
+ * Zarzadza WiFi i MQTT. Dziala na Core 0, niezaleznie od logiki gry.
+ * Blokowanie podczas reconnectu nie wplywa na task gry dzialajacy na Core 1.
  */
-
-void connectWiFi() {
-  if (WiFi.status() == WL_CONNECTED) return;
-
-  /* Odczekaj 15 sekund miedzy probami - bez tego loop() blokowaloby sie co iteracje */
-  static unsigned long lastAttempt = 0;
-  if (millis() - lastAttempt < 15000) return;
-  lastAttempt = millis();
-
-  logMessage("WiFi: laczenie...");
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-
-  unsigned long start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 10000) {
-    delay(250);
-  }
-
-  if (WiFi.status() == WL_CONNECTED) {
-    logMessage("WiFi: polaczono");
-  } else {
-    logMessage("WiFi: timeout - ponowna proba za 15s");
-    WiFi.disconnect(); /* wyczysc stan zeby nastepna proba zaczela od nowa */
-  }
-}
-
-void connectMQTT() {
-  if (mqtt.connected()) return;
-  if (WiFi.status() != WL_CONNECTED) return;
-
-  /* Odczekaj 5 sekund miedzy probami zeby nie spamowac brokera */
-  static unsigned long lastAttempt = 0;
-  if (millis() - lastAttempt < 5000) return;
-  lastAttempt = millis();
-
-  logMessage("MQTT: laczenie...");
-
-  if (mqtt.connect(PUZZLE_ID)) {
-    /* Po polaczeniu subskrybuj temat komend i wyslij aktualny status */
-    mqtt.subscribe(topicCmd.c_str());
-    logMessage("MQTT: polaczono");
-    publishStatus();
-  } else {
-    /* Kody bledow: https://pubsubclient.knolleary.net/api#state */
-    char buf[40];
-    snprintf(buf, sizeof(buf), "MQTT: blad polaczenia, kod: %d", mqtt.state());
-    logMessage(buf);
-  }
-}
-
-/* ================= SETUP ================= */
-
-void setup() {
-  Serial.begin(115200);
-  logMessage("Setup: start");
-
+static void networkTask(void*) {
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
   mqtt.setCallback(mqttCallback);
 
-  connectWiFi();
-  connectMQTT();
+  for (;;) {
+    /* WiFi — probuj co 15 sekund */
+    if (WiFi.status() != WL_CONNECTED) {
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+      for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) {
+        vTaskDelay(pdMS_TO_TICKS(250));  // czeka na polaczenie przez maks. 10s
+      }
+      if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("[NET] WiFi: polaczono");
+      } else {
+        WiFi.disconnect();
+        vTaskDelay(pdMS_TO_TICKS(15000));
+        continue;
+      }
+    }
+
+    /* MQTT — probuj co 5 sekund */
+    if (!mqtt.connected()) {
+      if (mqtt.connect(PUZZLE_ID)) {
+        mqtt.subscribe(topicCmd.c_str());
+        publishStatus();  // poinformuj serwer o aktualnym stanie po (re)polaczeniu
+        Serial.println("[NET] MQTT: polaczono");
+      } else {
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        continue;
+      }
+    }
+
+    /* Oproznij kolejke wychodzaca */
+    MqttMessage m;
+    while (xQueueReceive(pubQueue, &m, 0) == pdTRUE) {
+      mqtt.publish(m.topic, (const uint8_t*)m.payload, strlen(m.payload), m.retained);
+    }
+
+    mqtt.loop();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+/* ══════════════════════════ TASK: GAME (Core 1) ═════════════════════════════ */
+/*
+ * Glowna logika gry. Jedyny task ktory pisze do zmiennej "state".
+ * Odbiera komendy z kolejki i obsluguje sensory/aktuatory.
+ *
+ * ZASADA: nie uzywaj delay() — blokuje ten task i wszystkie jego peryferia.
+ * Uzywaj vTaskDelay() lub wzorca millis().
+ */
+static void gameTask(void*) {
+  if (testMode) {
+    state = RUNNING;
+    puzzleStartTime = millis();
+    logMessage("TEST: zagadka auto-startowana");
+  }
+
+  for (;;) {
+    /* Odbierz i obslu komendy z sieci */
+    MqttCommand c;
+    while (xQueueReceive(cmdQueue, &c, 0) == pdTRUE) {
+      handleCommand(c.cmd);
+    }
+
+    /* ================================================================
+     * TWOJA LOGIKA ZAGADKI — IMPLEMENTUJ TUTAJ
+     * ================================================================
+     *
+     * Sprawdzaj sensory tylko gdy state == RUNNING.
+     * Gdy zagadka rozwiazana — ustaw state = SOLVED i wywolaj publishStatus().
+     */
+    if (state == RUNNING) {
+      bool zagadkaRozwiazana = false;  /* <<< zastap swoim warunkiem */
+
+      if (zagadkaRozwiazana) {
+        state = SOLVED;
+        publishStatus();
+        /* TODO: wyzwol efekt rozwiazania (elektrozamek, dzwiek, LED itp.) */
+      }
+    }
+
+    /* Test mode: auto-reset 3 sekundy po rozwiazaniu */
+    if (testMode && state == SOLVED) {
+      static unsigned long solvedAt = 0;
+      if (solvedAt == 0) solvedAt = millis();
+      if (millis() - solvedAt >= 3000) {
+        solvedAt = 0;
+        state = RUNNING;
+        puzzleStartTime = millis();
+        logMessage("TEST: auto-reset do RUNNING");
+        /* TODO: zresetuj stan zagadki */
+      }
+    }
+
+    /* Telemetria co 5 sekund */
+    if (!testMode) {
+      static unsigned long lastTelemetry = 0;
+      if (millis() - lastTelemetry >= 5000) {
+        lastTelemetry = millis();
+
+        StaticJsonDocument<192> doc;
+        doc["puzzle"]    = PUZZLE_ID;
+        doc["state"]     = stateToString(state);
+        doc["uptime"]    = millis() / 1000;
+        doc["heap_free"] = ESP.getFreeHeap();
+        doc["temp_c"]    = temperatureRead();
+
+        MqttMessage m;
+        strlcpy(m.topic, topicTelemetry.c_str(), sizeof(m.topic));
+        serializeJson(doc, m.payload, sizeof(m.payload));
+        m.retained = false;
+        xQueueSend(pubQueue, &m, 0);
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(10));  /* ~100 Hz — wystarczy dla wiekszosci sensorow */
+  }
+}
+
+/* ══════════════════════════ SETUP ═══════════════════════════════════════════ */
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(TEST_MODE_PIN, INPUT_PULLUP);
+  testMode = (digitalRead(TEST_MODE_PIN) == LOW);
+  if (testMode) Serial.println("[TEST] Tryb testowy aktywny — WiFi/MQTT wylaczone");
+
+  cmdQueue = xQueueCreate(8,  sizeof(MqttCommand));
+  pubQueue = xQueueCreate(16, sizeof(MqttMessage));
 
   /* TODO: inicjalizacja pinow, sensorow, urzadzen zagadki */
   /* Przyklad:
    *   pinMode(PIN_PRZYCISK, INPUT_PULLUP);
    *   pinMode(PIN_ZAMEK,    OUTPUT);
    */
+
+  /* Task gry na Core 1 (priorytet 2), task sieci na Core 0 (priorytet 1) */
+  xTaskCreatePinnedToCore(gameTask, "game", 4096, nullptr, 2, nullptr, 1);
+  if (!testMode) {
+    xTaskCreatePinnedToCore(networkTask, "network", 6144, nullptr, 1, nullptr, 0);
+  }
 }
 
-/* ================= LOOP ================= */
-/*
- * loop() wykonuje sie nieprzerwanie, setki razy na sekunde.
- *
- * ZASADA: nigdy nie uzywaj delay() - blokuje caly procesor i zagadka
- * przestaje reagowac na komendy serwera i odczyty sensorow.
- *
- * ZAMIAST delay() uzywaj wzorca z millis():
- *
- *   static unsigned long ostatniCzas = 0;
- *   if (millis() - ostatniCzas >= 1000) {   // co 1 sekunde
- *     ostatniCzas = millis();
- *     // ... twoj kod
- *   }
- *
- * millis() zwraca liczbe milisekund od uruchomienia urzadzenia.
- * Odejmowanie (millis() - poprzedniCzas) jest bezpieczne nawet gdy licznik
- * przepelni sie po ~49 dniach - arytmetyka unsigned int zawija sie poprawnie.
- */
 void loop() {
-  connectWiFi();
-  connectMQTT();
-  mqtt.loop(); /* przetwarza przychodzace wiadomosci MQTT - musi byc wywolywane regularnie */
-
-  /* ================================================================
-   * TWOJA LOGIKA ZAGADKI - IMPLEMENTUJ TUTAJ
-   * ================================================================
-   *
-   * Sprawdzaj stan: tylko gdy state == RUNNING zagadka jest aktywna.
-   * Gdy gracz rozwiaze zagadke - ustaw state = SOLVED i wywolaj publishStatus().
-   *
-   * Przyklad struktury (zastap swoją logika):
-   */
-  if (state == RUNNING) {
-
-    /* TODO: odczytaj sensory i sprawdz warunek rozwiazania */
-    bool zagadkaRozwiazana = false; /* <<< zastap swoim warunkiem */
-
-    if (zagadkaRozwiazana) {
-      state = SOLVED;
-      publishStatus();
-      logMessage("Zagadka rozwiazana przez gracza");
-      /* TODO: wyzwol efekt rozwiazania (elektrozamek, dzwiek, LED itp.) */
-    }
-  }
-
-  /* ================================================================
-   * TELEMETRIA
-   * Wysyla "bicie serca" co 5 sekund zeby serwer wiedzial ze ESP32 zyje + informacje diagnostyczne.
-   * ================================================================ */
-  static unsigned long lastTelemetry = 0;
-  if (millis() - lastTelemetry >= 5000) {
-    lastTelemetry = millis();
-
-    if (mqtt.connected()) {
-      StaticJsonDocument<192> doc;
-      doc["puzzle"]    = PUZZLE_ID;
-      doc["state"]     = stateToString(state);
-      doc["uptime"]    = millis() / 1000;
-      doc["heap_free"] = ESP.getFreeHeap();  /* wolna pamiec RAM w bajtach - jezeli ta wartosc maleje z czasem, mamy wyciek pamieci */
-      doc["temp_c"]    = temperatureRead();  /* temperatura wewnetrzna ukladu ESP32, NIE otoczenia - moze byc 20-30°C powyzej temp. pokojowej
-                                               UWAGA: funkcja dostepna w Arduino Core dla ESP32 v1/v2; w v3 API sie zmienilo */
-
-      char buffer[192];
-      serializeJson(doc, buffer, sizeof(buffer));
-      mqtt.publish(topicTelemetry.c_str(), buffer);
-    }
-  }
+  vTaskDelete(nullptr);  /* usun task Arduino loop — nie jest potrzebny */
 }
